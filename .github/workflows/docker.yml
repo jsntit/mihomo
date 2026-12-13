@@ -14,8 +14,8 @@ name: Docker (GHCR)
 # 认证：只用 GITHUB_TOKEN（permissions.packages: write），不需要额外 secret。
 #
 # 两种常用组合：
-#   ref=Alpha-ts, version=v1.19.34-ts → 带 Tailscale 增强的镜像（当前 latest）
-#   ref=Alpha,    version=v1.19.34    → 纯净主线镜像（tag_latest 关掉，别抢 latest）
+#   ref=Alpha-ts, version=v1.19.35-ts → 带 Tailscale 增强的镜像（当前 latest）
+#   ref=Alpha,    version=v1.19.35    → 纯净主线镜像（tag_latest 关掉，别抢 latest）
 #
 # ⚠ 巡检只负责「上游发版 → 出新镜像」，**不会**替你把 ts 补丁 rebase 到新上游。
 #   带 `-ts` 后缀的镜像意味着 ts 分支已经合过那个版本；巡检出来的是同一份代码换个版本号，
@@ -30,9 +30,9 @@ on:
         required: true
         default: "Alpha-ts"
       version:
-        description: "版本号，同时写入内核 Version 与镜像 tag。默认 v1.19.34-ts（当前 ts 基线）；留空则自动推断（tag 名 / 分支+短sha）"
+        description: "版本号，同时写入内核 Version 与镜像 tag。默认 v1.19.35-ts（当前 ts 基线）；留空则自动推断（tag 名 / 分支+短sha）"
         required: false
-        default: "v1.19.34-ts"
+        default: "v1.19.35-ts"
       platforms:
         description: "平台列表（逗号分隔）。Dockerfile 只认 linux/amd64、linux/arm64、linux/arm/v7、linux/386、linux/riscv64"
         required: false
