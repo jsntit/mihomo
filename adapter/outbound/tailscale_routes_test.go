@@ -8,8 +8,11 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
+
+	C "github.com/metacubex/mihomo/constant"
 )
 
 func TestTailscaleAdvertisedRouteHandlers(t *testing.T) {
@@ -175,5 +178,216 @@ func TestTailscaleRelayUDP(t *testing.T) {
 				t.Fatalf("UDP relay did not stop: %s", mode)
 			}
 		})
+	}
+}
+
+func TestTailscaleInboundModeConfig(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"", tailscaleInboundModeDialer},
+		{"dialer", tailscaleInboundModeDialer},
+		{" Direct ", tailscaleInboundModeDirect},
+		{"TUNNEL", tailscaleInboundModeTunnel},
+	} {
+		ts, err := NewTailscale(TailscaleOption{
+			Name:        "ts-mode-" + tc.want,
+			InboundMode: tc.input,
+		})
+		if err != nil {
+			t.Fatalf("NewTailscale(%q): %v", tc.input, err)
+		}
+		if ts.inboundMode != tc.want {
+			_ = ts.Close()
+			t.Fatalf("inboundMode(%q) = %q, want %q", tc.input, ts.inboundMode, tc.want)
+		}
+		// Close must be idempotent.
+		if err := ts.Close(); err != nil {
+			t.Fatalf("first Close: %v", err)
+		}
+		if err := ts.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+	}
+	if _, err := NewTailscale(TailscaleOption{Name: "ts-bad-mode", InboundMode: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid inbound-mode")
+	}
+}
+
+func TestTailscaleInboundDirectModeDecouplesDialer(t *testing.T) {
+	underlay := &tailscaleTestDialer{}
+	direct := &tailscaleTestDialer{}
+	ts := &Tailscale{
+		Base:         &Base{dialer: underlay},
+		inboundMode:  tailscaleInboundModeDirect,
+		directDialer: direct,
+	}
+	if got := ts.inboundDialer(false); got != direct {
+		t.Fatalf("direct mode used %T, want directDialer", got)
+	}
+	if _, ok := ts.inboundDialer(true).(tailscaleHostDialer); !ok {
+		t.Fatalf("host-forward local mode used %T, want tailscaleHostDialer", ts.inboundDialer(true))
+	}
+	ts.inboundMode = tailscaleInboundModeDialer
+	if got := ts.inboundDialer(false); got != underlay {
+		t.Fatalf("dialer mode used %T, want underlay dialer", got)
+	}
+}
+
+func TestTailscaleUDPIdleTimeoutDefault(t *testing.T) {
+	if tailscaleUDPIdleTimeout < 60*time.Second {
+		t.Fatalf("tailscaleUDPIdleTimeout = %v, want >= 60s", tailscaleUDPIdleTimeout)
+	}
+}
+
+type tailscaleTestNatTable struct {
+	C.NatTable
+	mu      sync.Mutex
+	deleted []string
+}
+
+func (n *tailscaleTestNatTable) Delete(key string) {
+	n.mu.Lock()
+	n.deleted = append(n.deleted, key)
+	n.mu.Unlock()
+}
+
+type tailscaleTestTunnel struct {
+	mu       sync.Mutex
+	tcpMeta  *C.Metadata
+	udpMeta  *C.Metadata
+	udpKey   string
+	natTable *tailscaleTestNatTable
+}
+
+func (tt *tailscaleTestTunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
+	defer conn.Close()
+	tt.mu.Lock()
+	tt.tcpMeta = metadata
+	tt.mu.Unlock()
+	_, _ = io.Copy(conn, conn)
+}
+
+func (tt *tailscaleTestTunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
+	defer packet.Drop()
+	tt.mu.Lock()
+	tt.udpMeta = metadata
+	tt.udpKey = packet.LocalAddr().String()
+	tt.mu.Unlock()
+	_, _ = packet.WriteBack(packet.Data(), nil)
+}
+
+func (tt *tailscaleTestTunnel) NatTable() C.NatTable {
+	return tt.natTable
+}
+
+func TestTailscaleForwardToTunnel(t *testing.T) {
+	nat := &tailscaleTestNatTable{}
+	tun := &tailscaleTestTunnel{natTable: nat}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ts := &Tailscale{
+		Base:             NewBase(BaseOption{Name: "ts-exit"}),
+		option:           TailscaleOption{UDP: true},
+		ctx:              ctx,
+		inboundMode:      tailscaleInboundModeTunnel,
+		tunnel:           tun,
+		advertisedRoutes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+	}
+
+	src := netip.MustParseAddrPort("100.64.0.10:54321")
+	dst := netip.MustParseAddrPort("192.168.123.1:443")
+
+	// TCP through tunnel
+	tcpHandler, ok := ts.tcpHandlerForInboundFlow(src, dst)
+	if !ok || tcpHandler == nil {
+		t.Fatal("expected TCP tunnel handler")
+	}
+	client, incoming := net.Pipe()
+	defer client.Close()
+	tcpDone := make(chan struct{})
+	go func() {
+		tcpHandler(incoming)
+		close(tcpDone)
+	}()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	msg := []byte("hello through tunnel")
+	if _, err := client.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("TCP echo = %q, want %q", got, msg)
+	}
+	_ = client.Close()
+	select {
+	case <-tcpDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("TCP tunnel handler did not exit")
+	}
+	tun.mu.Lock()
+	tcpMeta := tun.tcpMeta
+	tun.mu.Unlock()
+	if tcpMeta == nil || tcpMeta.NetWork != C.TCP || tcpMeta.Type != C.TUNNEL ||
+		tcpMeta.SrcIP != src.Addr() || tcpMeta.SrcPort != src.Port() ||
+		tcpMeta.DstIP != dst.Addr() || tcpMeta.DstPort != dst.Port() ||
+		tcpMeta.InName != "ts-exit" {
+		t.Fatalf("unexpected TCP metadata: %+v", tcpMeta)
+	}
+
+	// UDP through tunnel (including empty datagram and idle cleanup)
+	incomingUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer incomingUDP.Close()
+	clientUDP, err := net.DialUDP("udp4", nil, incomingUDP.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+
+	udpDone := make(chan struct{})
+	go func() {
+		ts.forwardUDPToTunnelWithIdle(tailscaleTestUDPFlow{incomingUDP, clientUDP.LocalAddr().(*net.UDPAddr)}, src, dst, 200*time.Millisecond)
+		close(udpDone)
+	}()
+	_ = clientUDP.SetDeadline(time.Now().Add(3 * time.Second))
+	for _, payload := range [][]byte{[]byte("dns query"), {}, []byte("second packet")} {
+		if _, err := clientUDP.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 65535)
+		n, err := clientUDP.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(buf[:n], payload) {
+			t.Fatalf("UDP echo = %q, want %q", buf[:n], payload)
+		}
+	}
+	select {
+	case <-udpDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("UDP tunnel handler did not stop on idle")
+	}
+	tun.mu.Lock()
+	udpMeta := tun.udpMeta
+	udpKey := tun.udpKey
+	tun.mu.Unlock()
+	if udpMeta == nil || udpMeta.NetWork != C.UDP || udpMeta.Type != C.TUNNEL ||
+		udpMeta.SrcIP != src.Addr() || udpMeta.DstIP != dst.Addr() || udpMeta.InName != "ts-exit" {
+		t.Fatalf("unexpected UDP metadata: %+v", udpMeta)
+	}
+	nat.mu.Lock()
+	deleted := append([]string(nil), nat.deleted...)
+	nat.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != udpKey {
+		t.Fatalf("NAT deleted keys = %v, want [%s]", deleted, udpKey)
 	}
 }

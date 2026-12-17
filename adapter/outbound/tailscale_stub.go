@@ -8,20 +8,30 @@ type Tailscale struct {
 	*Base
 }
 
+type TailscaleHostForwardOption struct {
+	Enabled bool   `proxy:"enabled,omitempty"`
+	Target  string `proxy:"target,omitempty"`
+	TCP     *bool  `proxy:"tcp,omitempty"`
+	UDP     *bool  `proxy:"udp,omitempty"`
+}
+
 type TailscaleOption struct {
 	BasicOption
-	Name       string `proxy:"name"`
-	Hostname   string `proxy:"hostname,omitempty"`
-	AuthKey    string `proxy:"auth-key,omitempty"`
-	ControlURL string `proxy:"control-url,omitempty"`
-	StateDir   string `proxy:"state-dir,omitempty"`
-	Ephemeral  bool   `proxy:"ephemeral,omitempty"`
-	UDP        bool   `proxy:"udp,omitempty"`
+	Name       string  `proxy:"name"`
+	Hostname   string  `proxy:"hostname,omitempty"`
+	AuthKey    string  `proxy:"auth-key,omitempty"`
+	ControlURL string  `proxy:"control-url,omitempty"`
+	StateDir   string  `proxy:"state-dir,omitempty"`
+	Ephemeral  bool    `proxy:"ephemeral,omitempty"`
+	UDP        bool    `proxy:"udp,omitempty"`
+	Port       *uint16 `proxy:"port,omitempty"`
 
-	AcceptRoutes           *bool    `proxy:"accept-routes,omitempty"`
-	AdvertiseRoutes        []string `proxy:"advertise-routes,omitempty"`
-	ExitNode               string   `proxy:"exit-node,omitempty"`
-	ExitNodeAllowLANAccess *bool    `proxy:"exit-node-allow-lan-access,omitempty"`
+	AcceptRoutes           *bool                       `proxy:"accept-routes,omitempty"`
+	AdvertiseRoutes        []string                    `proxy:"advertise-routes,omitempty"`
+	InboundMode            string                      `proxy:"inbound-mode,omitempty"`
+	ExitNode               string                      `proxy:"exit-node,omitempty"`
+	ExitNodeAllowLANAccess *bool                       `proxy:"exit-node-allow-lan-access,omitempty"`
+	HostForward            *TailscaleHostForwardOption `proxy:"host-forward,omitempty"`
 }
 
 func NewTailscale(option TailscaleOption) (*Tailscale, error) {

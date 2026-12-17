@@ -76,7 +76,8 @@ func (t *Tailscale) forwardDestination(network string, dst netip.AddrPort, ip4, 
 	if network == "udp" && !t.option.UDP {
 		return netip.AddrPort{}, false, false
 	}
-	return dst, false, t.advertisesDestination(dst)
+	normalized := netip.AddrPortFrom(ip, dst.Port())
+	return normalized, false, t.advertisesDestination(normalized)
 }
 
 // Host connections stay in the host network namespace. In particular, they

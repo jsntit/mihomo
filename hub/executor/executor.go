@@ -309,7 +309,57 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
+	oldProxies, oldProviders := tunnel.UpdateProxies(proxies, providers)
+	closeReplacedBackgroundProxies(oldProxies, oldProviders, proxies, providers)
+}
+
+func closeReplacedBackgroundProxies(
+	oldProxies map[string]C.Proxy,
+	oldProviders map[string]P.ProxyProvider,
+	newProxies map[string]C.Proxy,
+	newProviders map[string]P.ProxyProvider,
+) {
+	kept := make(map[C.ProxyAdapter]struct{}, len(newProxies))
+	for _, p := range newProxies {
+		if p != nil {
+			kept[p.Adapter()] = struct{}{}
+		}
+	}
+	for _, pv := range newProviders {
+		if pv == nil {
+			continue
+		}
+		for _, p := range pv.Proxies() {
+			if p != nil {
+				kept[p.Adapter()] = struct{}{}
+			}
+		}
+	}
+
+	closeIfReplaced := func(p C.Proxy) {
+		if p == nil {
+			return
+		}
+		adapter := p.Adapter()
+		if _, ok := kept[adapter]; ok {
+			return
+		}
+		if _, ok := adapter.(C.BackgroundProxy); ok {
+			_ = adapter.Close()
+		}
+	}
+
+	for _, p := range oldProxies {
+		closeIfReplaced(p)
+	}
+	for _, pv := range oldProviders {
+		if pv == nil {
+			continue
+		}
+		for _, p := range pv.Proxies() {
+			closeIfReplaced(p)
+		}
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {

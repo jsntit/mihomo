@@ -44,12 +44,17 @@ type Tailscale struct {
 	backgroundOnce   sync.Once
 	advertisedRoutes []netip.Prefix
 	hostForward      *tailscaleHostForward
+	inboundMode      string
+	directDialer     C.Dialer
+	tunnel           C.Tunnel
 
 	backendInitOnce sync.Once
 	backendInitCh   chan struct{}
 	backendInitErr  error
 
 	serverStarted bool
+	closeOnce     sync.Once
+	closeErr      error
 
 	unregisterDNSResolver func()
 }
@@ -67,6 +72,7 @@ type TailscaleOption struct {
 
 	AcceptRoutes           *bool                       `proxy:"accept-routes,omitempty"`
 	AdvertiseRoutes        []string                    `proxy:"advertise-routes,omitempty"`
+	InboundMode            string                      `proxy:"inbound-mode,omitempty"`
 	ExitNode               string                      `proxy:"exit-node,omitempty"`
 	ExitNodeAllowLANAccess *bool                       `proxy:"exit-node-allow-lan-access,omitempty"`
 	HostForward            *TailscaleHostForwardOption `proxy:"host-forward,omitempty"`
@@ -122,6 +128,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	if err != nil {
 		return nil, err
 	}
+	inboundMode, err := parseTailscaleInboundMode(option.InboundMode)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := buildTailscaleMaskedPrefs(option); err != nil {
 		return nil, err
 	}
@@ -160,6 +170,9 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		backendInitCh:    make(chan struct{}),
 		advertisedRoutes: routes,
 		hostForward:      hostForward,
+		inboundMode:      inboundMode,
+		directDialer:     dialer.NewDialer(),
+		tunnel:           option.NewTunnel(),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	outbound.server = &tsnet.Server{
@@ -220,6 +233,8 @@ func (t *Tailscale) start() error {
 		ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
 		defer cancel()
 		if err := t.applyPrefs(ctx); err != nil {
+			_ = t.server.Close()
+			t.serverStarted = false
 			t.startErr = err
 			t.setBackendInitialized(err)
 			return
@@ -563,15 +578,17 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 }
 
 func (t *Tailscale) Close() error {
-	t.cancel()
-	if t.unregisterDNSResolver != nil {
-		t.unregisterDNSResolver()
-	}
-	t.startOnce.Do(func() {
-		t.startErr = errors.New("tailscale outbound closed")
+	t.closeOnce.Do(func() {
+		t.cancel()
+		if t.unregisterDNSResolver != nil {
+			t.unregisterDNSResolver()
+		}
+		t.startOnce.Do(func() {
+			t.startErr = errors.New("tailscale outbound closed")
+		})
+		if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
+			t.closeErr = t.server.Close()
+		}
 	})
-	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
-		return t.server.Close()
-	}
-	return nil
+	return t.closeErr
 }

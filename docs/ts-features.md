@@ -69,20 +69,26 @@ proxies:
     type: tailscale
     auth-key: tskey-auth-xxxx
     state-dir: ./tailscale
+    udp: true # 如需转发内网/出口 UDP（如 DNS、QUIC），必须开启
     advertise-routes:
       - 192.168.1.0/24
       - fd12:3456:789a::/64
+    inbound-mode: dialer # 可选：dialer（默认）| direct | tunnel
 ```
 
 行为细节：
 
 - 路由要在 **Tailscale / Headscale 控制台批准**之后，其他节点才会真正使用。
-- 设为 `[]` 会**清除**已发布的路由。
+- 设为 `[]` 会**清除**已发布的路由；如果直接删除该字段，`state-dir` 里旧的路由记录不会被主动清除。
 - 只要配置了这个字段（包括 `[]`），节点就会在运行时主动启动；仅做配置检查（`-t`）不会启动节点。
 - 同时发布 `0.0.0.0/0` 和 `::/0` 等于把自己声明成 **exit node**，此时不能再配 `exit-node`。
-- 进入这些网段的 TCP/UDP 由 userspace 网络栈**从本机转发**出去，
-  沿用 `interface-name`、`routing-mark`、`dialer-proxy`。
-- 校验：空前缀、非法 CIDR、重复前缀都会在配置解析阶段报错。
+- 进入这些网段的 TCP/UDP 由 userspace 网络栈在 mihomo 进程内直接转发（**无需开启 TUN 模式**），UDP 会话空闲超时为 60 秒并复用缓冲池；如需转发子网 UDP，请配置 `udp: true`。
+- `inbound-mode` 控制入站转发方式（不影响 `host-forward`）：
+  - `dialer`（默认）：复用该节点的底层 dialer，沿用 `interface-name`、`routing-mark`、`dialer-proxy`；
+  - `direct`：走宿主机系统直连 dialer，与该节点自身的 `dialer-proxy` / `interface-name` / `ip-version` 解耦，适合节点本身走 WAN/代理而子网路由访问本地 LAN 的场景；
+  - `tunnel`：将入站 TCP/UDP 注入 mihomo 规则引擎（`rules`、嗅探与面板连接统计均生效，并附带 `IN-NAME` 为节点名），适合 Exit Node 走分流规则的场景；注意规则中不要把该入站流量再次路由回同一个 `tailscale` 节点以免成环。
+- 配置热重载或 provider 更新时，会先同步关闭被替换的旧后台节点（释放固定 UDP 端口与 `state-dir`），再启动新节点。
+- 校验：空前缀、非法 CIDR、重复前缀、非法 `inbound-mode` 都会在配置解析阶段报错。
 
 ## 2. `port`：固定 UDP 监听端口
 

@@ -103,13 +103,40 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.mutex.Lock()
-	defer bp.mutex.Unlock()
+	oldProxies := bp.proxies
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
+	bp.mutex.Unlock()
+
+	closeReplacedBackgroundProxies(oldProxies, proxies)
 	startBackgroundProxies(proxies)
 	if bp.healthCheck.auto() {
 		go bp.healthCheck.check()
+	}
+}
+
+func closeReplacedBackgroundProxies(oldProxies, newProxies []C.Proxy) {
+	if len(oldProxies) == 0 {
+		return
+	}
+	kept := make(map[C.ProxyAdapter]struct{}, len(newProxies))
+	for _, proxy := range newProxies {
+		if proxy != nil {
+			kept[proxy.Adapter()] = struct{}{}
+		}
+	}
+	for _, proxy := range oldProxies {
+		if proxy == nil {
+			continue
+		}
+		adapter := proxy.Adapter()
+		if _, ok := kept[adapter]; ok {
+			continue
+		}
+		if _, ok := adapter.(C.BackgroundProxy); ok {
+			_ = adapter.Close()
+		}
 	}
 }
 

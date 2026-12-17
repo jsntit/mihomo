@@ -1382,13 +1382,15 @@ proxies: # socks5
     # 服务看到的来源是本地转发连接；此模式与原生客户端的系统 TUN 模式不同。
     # 本机转发直接连接 loopback，不使用 dialer-proxy、interface-name、routing-mark 或 ip-version。
     # accept-routes: true # 是否接受 Tailnet 中发布的 subnet routes
-    # advertise-routes: # 把本机可达网段发布到 Tailnet，其他节点经此节点访问这些地址
+    # advertise-routes: # 把本机可达网段发布到 Tailnet，其他节点经此节点访问这些地址（无需开启 TUN）
     #   - 192.168.1.0/24
     #   - fd12:3456:789a::/64
+    # inbound-mode: dialer # 可选：dialer（默认，沿用当前节点 dialer-proxy/interface-name）| direct（解耦并直连宿主机网络）| tunnel（进入 mihomo 规则分流引擎）
     # 路由需要在 Tailscale/Headscale 控制台批准后，其他节点才会使用。设为 [] 会清除已发布的路由。
     # 配置此字段（包括 []）后，节点会在运行时主动启动；仅检查配置（-t）不会启动节点。
     # 同时发布 0.0.0.0/0 和 ::/0 表示作为 exit node，此时不能再配置 exit-node。
-    # 进入这些网段的 TCP/UDP 由 userspace 网络栈从本机转发出去，沿用 interface-name、routing-mark 和 dialer-proxy。
+    # 进入这些网段的 TCP/UDP 由 userspace 网络栈转发出去（UDP 转发需开启上面的 udp: true，空闲超时 60s）。
+    # 使用 inbound-mode: tunnel 时可通过 IN-NAME 规则匹配该节点名，注意避免规则再次把流量导回本节点导致环路。
     # TUN 的普通 ping 也可按规则经此节点探测；仅收到目标 ICMP 回复后回包，本节点地址在上线后本地回应。
     # 此功能是 echo 代理，探测包由 Tailscale 生成；不支持 traceroute、MTU 探测或任意 ICMP 报文透传。
     # exit-node: 100.64.0.1 # 使用指定 exit node，可填写节点 IP；也支持 auto:any

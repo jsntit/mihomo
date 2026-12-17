@@ -4,15 +4,45 @@ package outbound
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tailscale/types/nettype"
 )
+
+const (
+	// tailscaleUDPIdleTimeout matches tunnel/tunnel.go's UDP session idle timeout.
+	// C.DefaultUDPTimeout is only the dial timeout (5s) and is too short for active UDP flows.
+	tailscaleUDPIdleTimeout = 60 * time.Second
+	tailscaleUDPMaxPayload  = 65535
+
+	tailscaleInboundModeDialer = "dialer"
+	tailscaleInboundModeDirect = "direct"
+	tailscaleInboundModeTunnel = "tunnel"
+)
+
+func parseTailscaleInboundMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", tailscaleInboundModeDialer:
+		return tailscaleInboundModeDialer, nil
+	case tailscaleInboundModeDirect:
+		return tailscaleInboundModeDirect, nil
+	case tailscaleInboundModeTunnel:
+		return tailscaleInboundModeTunnel, nil
+	default:
+		return "", fmt.Errorf("invalid tailscale inbound-mode %q: must be dialer, direct or tunnel", mode)
+	}
+}
 
 // StartBackground enables inbound forwarding and publishes (or explicitly clears)
 // routes even if no outbound connection uses this adapter. Constructors remain
@@ -43,18 +73,32 @@ func (t *Tailscale) advertisesDestination(dst netip.AddrPort) bool {
 	return false
 }
 
-func (t *Tailscale) tcpHandlerForInboundFlow(_, dst netip.AddrPort) (func(net.Conn), bool) {
+func (t *Tailscale) tcpHandlerForInboundFlow(src, dst netip.AddrPort) (func(net.Conn), bool) {
 	dst, local, ok := t.inboundDestination("tcp", dst)
 	if !ok {
 		return nil, false
 	}
+	if !local && t.inboundMode == tailscaleInboundModeTunnel {
+		if t.tunnel == nil {
+			log.Warnln("[Tailscale](%s) inbound-mode tunnel unavailable for TCP %s", t.Name(), dst)
+			return nil, false
+		}
+		return func(conn net.Conn) { t.forwardTCPToTunnel(conn, src, dst) }, true
+	}
 	return func(conn net.Conn) { t.forwardTCP(conn, dst, t.inboundDialer(local)) }, true
 }
 
-func (t *Tailscale) udpHandlerForInboundFlow(_, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
+func (t *Tailscale) udpHandlerForInboundFlow(src, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
 	dst, local, ok := t.inboundDestination("udp", dst)
 	if !ok {
 		return nil, false
+	}
+	if !local && t.inboundMode == tailscaleInboundModeTunnel {
+		if t.tunnel == nil {
+			log.Warnln("[Tailscale](%s) inbound-mode tunnel unavailable for UDP %s", t.Name(), dst)
+			return nil, false
+		}
+		return func(conn nettype.ConnPacketConn) { t.forwardUDPToTunnel(conn, src, dst) }, true
 	}
 	return func(conn nettype.ConnPacketConn) { t.forwardUDP(conn, dst, t.inboundDialer(local)) }, true
 }
@@ -62,6 +106,12 @@ func (t *Tailscale) udpHandlerForInboundFlow(_, dst netip.AddrPort) (func(nettyp
 func (t *Tailscale) inboundDialer(local bool) C.Dialer {
 	if local {
 		return tailscaleHostDialer{}
+	}
+	if t.inboundMode == tailscaleInboundModeDirect {
+		if t.directDialer != nil {
+			return t.directDialer
+		}
+		return dialer.NewDialer()
 	}
 	return t.dialer
 }
@@ -80,10 +130,32 @@ func (t *Tailscale) forwardTCP(client net.Conn, dst netip.AddrPort, d C.Dialer) 
 	_ = N.RelayContext(t.ctx, client, backend)
 }
 
+func (t *Tailscale) forwardTCPToTunnel(client net.Conn, src, dst netip.AddrPort) {
+	defer N.SetupContextForConn(t.ctx, client)(nil)
+	srcIP := src.Addr().Unmap()
+	dstIP := dst.Addr().Unmap()
+	metadata := &C.Metadata{
+		NetWork: C.TCP,
+		Type:    C.TUNNEL,
+		SrcIP:   srcIP,
+		SrcPort: src.Port(),
+		DstIP:   dstIP,
+		DstPort: dst.Port(),
+		InName:  t.Name(),
+	}
+	if srcIP.IsValid() {
+		metadata.RawSrcAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(srcIP, src.Port()))
+	}
+	if dstIP.IsValid() {
+		metadata.RawDstAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(dstIP, dst.Port()))
+	}
+	t.tunnel.HandleTCPConn(client, metadata)
+}
+
 func (t *Tailscale) forwardUDP(client net.Conn, dst netip.AddrPort, d C.Dialer) {
 	defer client.Close()
 	defer N.SetupContextForConn(t.ctx, client)(nil)
-	dialCtx, dialCancel := context.WithTimeout(t.ctx, C.DefaultTCPTimeout)
+	dialCtx, dialCancel := context.WithTimeout(t.ctx, C.DefaultUDPTimeout)
 	network := "udp4"
 	if dst.Addr().Is6() {
 		network = "udp6"
@@ -95,7 +167,134 @@ func (t *Tailscale) forwardUDP(client net.Conn, dst netip.AddrPort, d C.Dialer) 
 		return
 	}
 	defer backend.Close()
-	tailscaleRelayUDP(t.ctx, client, backend, dst, C.DefaultUDPTimeout)
+	tailscaleRelayUDP(t.ctx, client, backend, dst, tailscaleUDPIdleTimeout)
+}
+
+func (t *Tailscale) forwardUDPToTunnel(client net.Conn, src, dst netip.AddrPort) {
+	t.forwardUDPToTunnelWithIdle(client, src, dst, tailscaleUDPIdleTimeout)
+}
+
+func (t *Tailscale) forwardUDPToTunnelWithIdle(client net.Conn, src, dst netip.AddrPort, idle time.Duration) {
+	ctx, cancel := context.WithCancel(t.ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	defer stop()
+	timer := time.AfterFunc(idle, cancel)
+	defer timer.Stop()
+
+	srcIP := src.Addr().Unmap()
+	dstIP := dst.Addr().Unmap()
+	var rawSrcAddr, rawDstAddr net.Addr
+	if srcIP.IsValid() {
+		rawSrcAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(srcIP, src.Port()))
+	}
+	if dstIP.IsValid() {
+		rawDstAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, dst.Port()))
+	}
+	connID := utils.NewUUIDV4().String()
+	customSrcAddr := N.NewCustomAddr("Tailscale", connID, rawSrcAddr)
+	inAddr := client.LocalAddr()
+
+	var mu sync.Mutex
+	closed := false
+	defer func() {
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		_ = client.Close()
+		if nat := t.tunnel.NatTable(); nat != nil {
+			nat.Delete(customSrcAddr.String())
+		}
+	}()
+
+	for {
+		buf := pool.Get(tailscaleUDPMaxPayload)
+		n, err := client.Read(buf)
+		if err != nil {
+			_ = pool.Put(buf)
+			return
+		}
+		timer.Reset(idle)
+		pkt := &tailscaleTunnelPacket{
+			client:  client,
+			mu:      &mu,
+			closed:  &closed,
+			rAddr:   customSrcAddr,
+			lAddr:   inAddr,
+			payload: buf[:n],
+			timer:   timer,
+			idle:    idle,
+		}
+		metadata := &C.Metadata{
+			NetWork:    C.UDP,
+			Type:       C.TUNNEL,
+			SrcIP:      srcIP,
+			SrcPort:    src.Port(),
+			DstIP:      dstIP,
+			DstPort:    dst.Port(),
+			InName:     t.Name(),
+			RawSrcAddr: rawSrcAddr,
+			RawDstAddr: rawDstAddr,
+		}
+		t.tunnel.HandleUDPPacket(pkt, metadata)
+	}
+}
+
+type tailscaleTunnelPacket struct {
+	client  net.Conn
+	mu      *sync.Mutex
+	closed  *bool
+	rAddr   net.Addr
+	lAddr   net.Addr
+	payload []byte
+	timer   *time.Timer
+	idle    time.Duration
+}
+
+func (p *tailscaleTunnelPacket) Data() []byte {
+	return p.payload
+}
+
+func (p *tailscaleTunnelPacket) WriteBack(b []byte, _ net.Addr) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if *p.closed {
+		return 0, net.ErrClosed
+	}
+	n, err := p.client.Write(b)
+	if err == nil {
+		p.timer.Reset(p.idle)
+	}
+	return n, err
+}
+
+func (p *tailscaleTunnelPacket) LocalAddr() net.Addr {
+	return p.rAddr
+}
+
+func (p *tailscaleTunnelPacket) Drop() {
+	if p.payload != nil {
+		_ = pool.Put(p.payload)
+		p.payload = nil
+	}
+}
+
+func (p *tailscaleTunnelPacket) InAddr() net.Addr {
+	return p.lAddr
+}
+
+func tailscaleMatchUDPAddr(addr net.Addr, dst netip.AddrPort) bool {
+	if udpAddr, ok := addr.(*net.UDPAddr); ok {
+		ap := udpAddr.AddrPort()
+		return ap.Port() == dst.Port() && ap.Addr().Unmap() == dst.Addr().Unmap()
+	}
+	from, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return false
+	}
+	return from.Port() == dst.Port() && from.Addr().Unmap() == dst.Addr().Unmap()
 }
 
 // A UDP flow keeps datagram boundaries (including empty packets), accepts replies
@@ -114,14 +313,14 @@ func tailscaleRelayUDP(parent context.Context, client net.Conn, backend net.Pack
 	go func() {
 		defer close(done)
 		defer cancel()
-		buf := make([]byte, 65535)
+		buf := pool.Get(tailscaleUDPMaxPayload)
+		defer func() { _ = pool.Put(buf) }()
 		for {
 			n, addr, err := backend.ReadFrom(buf)
 			if err != nil {
 				return
 			}
-			from, err := netip.ParseAddrPort(addr.String())
-			if err != nil || from.Port() != dst.Port() || from.Addr().Unmap() != dst.Addr().Unmap() {
+			if !tailscaleMatchUDPAddr(addr, dst) {
 				continue
 			}
 			if _, err = client.Write(buf[:n]); err != nil {
@@ -130,7 +329,8 @@ func tailscaleRelayUDP(parent context.Context, client net.Conn, backend net.Pack
 			timer.Reset(idle)
 		}
 	}()
-	buf := make([]byte, 65535)
+	buf := pool.Get(tailscaleUDPMaxPayload)
+	defer func() { _ = pool.Put(buf) }()
 	remote := net.UDPAddrFromAddrPort(dst)
 	for {
 		n, err := client.Read(buf)
