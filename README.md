@@ -26,7 +26,7 @@
 >
 > | 新增能力 | 配置项 |
 > |---|---|
-> | 把本机可达网段发布进 tailnet（subnet router） | `advertise-routes` |
+> | 把本机可达网段发布进 tailnet（subnet router，无需 TUN） | `advertise-routes` / `inbound-mode` |
 > | 固定 UDP 监听端口（默认 41641，与原生客户端一致） | `port` |
 > | 把 tailnet 入站转发到本机 loopback 服务 | `host-forward` |
 > | TUN 内 ping 走 Tailscale 真正发 ICMP echo | `NETWORK,ICMP` 规则 |

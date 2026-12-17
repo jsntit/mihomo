@@ -7,9 +7,8 @@
 ## 与主线的关系
 
 - **基线**：始终是上游最新 release 的 commit（当前 `v1.19.35` / `af0c8cd6`）。
-- **额外内容**：上游待合并 PR 里的 4 个 Tailscale 提交（来源见下一节），外加一个 CI 工作流。
-- 相对基线的代码差异：**12 个新增文件 + 11 个修改文件，+1828 / −29**。
-  除 Tailscale 相关文件和 `docs/config.yaml` 注释外，其余代码与主线完全一致。
+- **额外内容**：上游待合并 PR [#3248](https://github.com/MetaCubeX/mihomo/pull/3248) 里的 4 个 Tailscale 提交（来源见下一节）、本分支追加的入站转发与热重载优化提交（`fff9620`），外加 CI 工作流。
+- 除 Tailscale 相关文件、`hub/executor/executor.go`（热重载关闭旧后台节点）和 `docs/config.yaml` 注释外，其余代码与主线完全一致。
 
 ## 来源：这些功能是从哪同步的
 
@@ -53,7 +52,7 @@ PR 共 5 个提交 / 22 个文件，其中 4 个是功能提交，逐个 cherry-
 | 能力 | 主线（MetaCubeX/mihomo） | 本分支 |
 |---|---|---|
 | `tailscale` 出站代理、`accept-routes`、`exit-node` | ✅ | ✅（与主线相同） |
-| `advertise-routes`：把本机可达网段发布进 tailnet | ❌ | ✅ |
+| `advertise-routes`：把本机可达网段发布进 tailnet | ❌ | ✅（支持 `inbound-mode: dialer/direct/tunnel`） |
 | `port`：固定 UDP 监听端口 | ❌（随机） | ✅ 默认 41641 |
 | `host-forward`：tailnet 入站转发到本机 loopback 服务 | ❌ | ✅ |
 | TUN 内 ping 目标时经 Tailscale 真正发 ICMP echo | ❌ | ✅（`NETWORK,ICMP` 规则） |
@@ -162,6 +161,23 @@ mihomo-<goos>-<output>-<版本>.gz    # windows 为 .zip
 ```
 
 产物版本号自带 `-ts` 后缀，例如 `v1.19.35-ts`，`mihomo -v` 会显示这个版本。
+
+## 单元测试与构建验证
+
+在 `go1.24.4 linux/arm64` 环境下，开启竞态检测（`-race`）与 `-tags with_gvisor` 运行全部 Tailscale 与 ICMP 相关单元测试，**26 个顶层测试（含 36 个子测试）全部通过**：
+
+| 包 | 测试命令 | 用例数 | 结果 | 覆盖内容 |
+|---|---|---|---|---|
+| `adapter/outbound` | `go test -race -tags with_gvisor -v ./adapter/outbound -run Tailscale` | 19（+36 子测试） | ✅ PASS | `advertise-routes` 校验/转发/清除、`inbound-mode`（`dialer`/`direct`/`tunnel`）解析与转发、60s UDP 空闲超时与缓冲池、`host-forward` TCP/UDP、`port` 端口配置 |
+| `adapter/provider` | `go test -race -tags with_gvisor -v ./adapter/provider -run TestBackgroundProxy` | 2 | ✅ PASS | `BackgroundProxy` 生命周期、provider 更新时先关闭旧实例再启动新实例 |
+| `tunnel` | `go test -race -tags with_gvisor -v ./tunnel -run ICMP` | 1 | ✅ PASS | `NETWORK,ICMP` 规则路由解析 |
+| `listener/sing_tun` | `go test -race -tags with_gvisor -v ./listener/sing_tun -run ICMP` | 4 | ✅ PASS | TUN ICMP echo 回复、探测失败拦截、并发取消与限流、空闲超时 |
+
+多构建标签编译验证：
+
+- `go build -tags with_gvisor -o /dev/null .`：✅ PASS
+- `go build -tags "with_gvisor,no_tailscale" -o /dev/null .`：✅ PASS
+- `go build -o /dev/null .`：✅ PASS
 
 ## 同步上游
 
