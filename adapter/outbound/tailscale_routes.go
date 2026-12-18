@@ -31,6 +31,13 @@ const (
 	tailscaleInboundModeTunnel = "tunnel"
 )
 
+var tailscaleStartBackoffs = []time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
+
 func parseTailscaleInboundMode(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", tailscaleInboundModeDialer:
@@ -44,20 +51,69 @@ func parseTailscaleInboundMode(mode string) (string, error) {
 	}
 }
 
+func parseTailscaleUDPTimeout(seconds int) (time.Duration, error) {
+	if seconds < 0 {
+		return 0, fmt.Errorf("invalid tailscale udp-timeout %d: must be >= 0", seconds)
+	}
+	if seconds == 0 {
+		return tailscaleUDPIdleTimeout, nil
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+func (t *Tailscale) udpIdleDuration() time.Duration {
+	if t.udpIdleTimeout > 0 {
+		return t.udpIdleTimeout
+	}
+	return tailscaleUDPIdleTimeout
+}
+
+func (t *Tailscale) logName() string {
+	if t.Base != nil {
+		return t.Name()
+	}
+	return t.option.Name
+}
+
 // StartBackground enables inbound forwarding and publishes (or explicitly clears)
 // routes even if no outbound connection uses this adapter. Constructors remain
-// free of network side effects.
+// free of network side effects. Startup retries with backoff on transient errors
+// until it succeeds or the adapter is closed.
 func (t *Tailscale) StartBackground() {
 	if t.option.AdvertiseRoutes == nil && t.hostForward == nil {
 		return
 	}
 	t.backgroundOnce.Do(func() {
-		go func() {
-			if err := t.start(); err != nil && t.ctx.Err() == nil {
-				log.Warnln("[Tailscale](%s) start inbound forwarding failed: %v", t.Name(), err)
-			}
-		}()
+		go t.startBackgroundLoop(func() error {
+			_, err := t.start()
+			return err
+		}, tailscaleStartBackoffs)
 	})
+}
+
+func (t *Tailscale) startBackgroundLoop(attemptStart func() error, backoffs []time.Duration) {
+	for attempt := 0; ; attempt++ {
+		err := attemptStart()
+		if err == nil || t.ctx.Err() != nil {
+			return
+		}
+		backoff := 30 * time.Second
+		if len(backoffs) > 0 {
+			idx := attempt
+			if idx >= len(backoffs) {
+				idx = len(backoffs) - 1
+			}
+			backoff = backoffs[idx]
+		}
+		log.Warnln("[Tailscale](%s) start inbound forwarding failed (retrying in %s): %v", t.logName(), backoff, err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-t.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (t *Tailscale) advertisesDestination(dst netip.AddrPort) bool {
@@ -167,11 +223,11 @@ func (t *Tailscale) forwardUDP(client net.Conn, dst netip.AddrPort, d C.Dialer) 
 		return
 	}
 	defer backend.Close()
-	tailscaleRelayUDP(t.ctx, client, backend, dst, tailscaleUDPIdleTimeout)
+	tailscaleRelayUDP(t.ctx, client, backend, dst, t.udpIdleDuration())
 }
 
 func (t *Tailscale) forwardUDPToTunnel(client net.Conn, src, dst netip.AddrPort) {
-	t.forwardUDPToTunnelWithIdle(client, src, dst, tailscaleUDPIdleTimeout)
+	t.forwardUDPToTunnelWithIdle(client, src, dst, t.udpIdleDuration())
 }
 
 func (t *Tailscale) forwardUDPToTunnelWithIdle(client net.Conn, src, dst netip.AddrPort, idle time.Duration) {
@@ -209,21 +265,30 @@ func (t *Tailscale) forwardUDPToTunnelWithIdle(client net.Conn, src, dst netip.A
 		}
 	}()
 
+	readBuf := pool.Get(tailscaleUDPMaxPayload)
+	defer func() { _ = pool.Put(readBuf) }()
+
 	for {
-		buf := pool.Get(tailscaleUDPMaxPayload)
-		n, err := client.Read(buf)
+		n, err := client.Read(readBuf)
 		if err != nil {
-			_ = pool.Put(buf)
 			return
 		}
 		timer.Reset(idle)
+		var payload []byte
+		if n > 0 {
+			payload = pool.Get(n)
+			copy(payload, readBuf[:n])
+		} else {
+			payload = []byte{}
+		}
 		pkt := &tailscaleTunnelPacket{
 			client:  client,
 			mu:      &mu,
 			closed:  &closed,
 			rAddr:   customSrcAddr,
 			lAddr:   inAddr,
-			payload: buf[:n],
+			payload: payload,
+			pooled:  n > 0,
 			timer:   timer,
 			idle:    idle,
 		}
@@ -249,6 +314,7 @@ type tailscaleTunnelPacket struct {
 	rAddr   net.Addr
 	lAddr   net.Addr
 	payload []byte
+	pooled  bool
 	timer   *time.Timer
 	idle    time.Duration
 }
@@ -275,10 +341,11 @@ func (p *tailscaleTunnelPacket) LocalAddr() net.Addr {
 }
 
 func (p *tailscaleTunnelPacket) Drop() {
-	if p.payload != nil {
+	if p.pooled && p.payload != nil {
 		_ = pool.Put(p.payload)
-		p.payload = nil
 	}
+	p.payload = nil
+	p.pooled = false
 }
 
 func (p *tailscaleTunnelPacket) InAddr() net.Addr {

@@ -32,6 +32,34 @@ import (
 	"github.com/samber/lo"
 )
 
+type tailscaleInitState struct {
+	once sync.Once
+	ch   chan struct{}
+	err  error
+}
+
+func newTailscaleInitState() *tailscaleInitState {
+	return &tailscaleInitState{ch: make(chan struct{})}
+}
+
+func (s *tailscaleInitState) set(err error) {
+	s.once.Do(func() {
+		s.err = err
+		close(s.ch)
+	})
+}
+
+func (s *tailscaleInitState) wait(ctx, parent context.Context) error {
+	select {
+	case <-s.ch:
+		return s.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-parent.Done():
+		return parent.Err()
+	}
+}
+
 type Tailscale struct {
 	*Base
 	server           *tsnet.Server
@@ -39,22 +67,28 @@ type Tailscale struct {
 	option           TailscaleOption
 	ctx              context.Context
 	cancel           context.CancelFunc
-	startOnce        sync.Once
-	startErr         error
+	startMu          sync.Mutex
+	serverStarted    bool
+	serverNeedsReset bool
+	closed           bool
 	backgroundOnce   sync.Once
 	advertisedRoutes []netip.Prefix
 	hostForward      *tailscaleHostForward
 	inboundMode      string
+	udpIdleTimeout   time.Duration
 	directDialer     C.Dialer
 	tunnel           C.Tunnel
 
+	// Initial backend notification preserved for callers/tests inspecting the first start attempt.
 	backendInitOnce sync.Once
 	backendInitCh   chan struct{}
 	backendInitErr  error
+	initState       *tailscaleInitState
 
-	serverStarted bool
-	closeOnce     sync.Once
-	closeErr      error
+	udpDisabledWarnOnce sync.Once
+
+	closeOnce sync.Once
+	closeErr  error
 
 	unregisterDNSResolver func()
 }
@@ -68,6 +102,7 @@ type TailscaleOption struct {
 	StateDir   string  `proxy:"state-dir,omitempty"`
 	Ephemeral  bool    `proxy:"ephemeral,omitempty"`
 	UDP        bool    `proxy:"udp,omitempty"`
+	UDPTimeout int     `proxy:"udp-timeout,omitempty"`
 	Port       *uint16 `proxy:"port,omitempty"`
 
 	AcceptRoutes           *bool                       `proxy:"accept-routes,omitempty"`
@@ -132,6 +167,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	if err != nil {
 		return nil, err
 	}
+	udpIdleTimeout, err := parseTailscaleUDPTimeout(option.UDPTimeout)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := buildTailscaleMaskedPrefs(option); err != nil {
 		return nil, err
 	}
@@ -168,98 +207,137 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		ctx:              ctx,
 		cancel:           cancel,
 		backendInitCh:    make(chan struct{}),
+		initState:        newTailscaleInitState(),
 		advertisedRoutes: routes,
 		hostForward:      hostForward,
 		inboundMode:      inboundMode,
+		udpIdleTimeout:   udpIdleTimeout,
 		directDialer:     dialer.NewDialer(),
 		tunnel:           option.NewTunnel(),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
-	outbound.server = &tsnet.Server{
-		Dir:        option.StateDir,
-		Hostname:   option.Hostname,
-		AuthKey:    option.AuthKey,
-		ControlURL: option.ControlURL,
-		Ephemeral:  option.Ephemeral,
-		Port:       port,
-		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
-			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
-			conn, err := outbound.dialer.DialContext(ctx, network, address)
-			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
-			return conn, err
-		},
-		SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
-			log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", option.Name, network, address)
-			var rAddrPort netip.AddrPort
-			if strings.HasSuffix(network, "6") {
-				rAddrPort = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
-			} else {
-				rAddrPort = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
-			}
-			pc, err := outbound.dialer.ListenPacket(ctx, network, address, rAddrPort)
-			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
-			return pc, err
-		},
-		ExtraRootCAs: ca.GetCertPool(),
-		LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
-			log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", option.Name, host)
-			ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
-			log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, ips, err)
-			return ips, err
-		},
-		UserLogf: func(format string, args ...any) {
-			log.Infoln("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))
-		},
-		Logf: func(format string, args ...any) {
-			log.Debugln("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))
-		},
-	}
-	outbound.server.RegisterFallbackTCPHandler(outbound.tcpHandlerForInboundFlow)
-	outbound.server.RegisterFallbackUDPHandler(outbound.udpHandlerForInboundFlow)
+	outbound.server = outbound.newServer(option.StateDir, port)
 	dnsTransport := tailscaleDNSTransport{tailscale: outbound}
 	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
 	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
 	return outbound, nil
 }
 
-func (t *Tailscale) start() error {
-	t.startOnce.Do(func() {
-		if err := t.server.Start(); err != nil {
-			t.startErr = err
-			t.setBackendInitialized(err)
-			return
+func (t *Tailscale) newServer(dir string, port uint16) *tsnet.Server {
+	name := t.option.Name
+	srv := &tsnet.Server{
+		Dir:        dir,
+		Hostname:   t.option.Hostname,
+		AuthKey:    t.option.AuthKey,
+		ControlURL: t.option.ControlURL,
+		Ephemeral:  t.option.Ephemeral,
+		Port:       port,
+		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
+			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", name, network, address)
+			conn, err := t.dialer.DialContext(ctx, network, address)
+			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", name, network, address, err)
+			return conn, err
+		},
+		SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
+			log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", name, network, address)
+			var rAddrPort netip.AddrPort
+			if strings.HasSuffix(network, "6") {
+				rAddrPort = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+			} else {
+				rAddrPort = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+			}
+			pc, err := t.dialer.ListenPacket(ctx, network, address, rAddrPort)
+			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", name, network, address, err)
+			return pc, err
+		},
+		ExtraRootCAs: ca.GetCertPool(),
+		LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", name, host)
+			ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
+			log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", name, host, ips, err)
+			return ips, err
+		},
+		UserLogf: func(format string, args ...any) {
+			log.Infoln("[Tailscale](%s) %s", name, fmt.Sprintf(format, args...))
+		},
+		Logf: func(format string, args ...any) {
+			log.Debugln("[Tailscale](%s) %s", name, fmt.Sprintf(format, args...))
+		},
+	}
+	srv.RegisterFallbackTCPHandler(t.tcpHandlerForInboundFlow)
+	srv.RegisterFallbackUDPHandler(t.udpHandlerForInboundFlow)
+	return srv
+}
+
+func (t *Tailscale) currentServer() *tsnet.Server {
+	t.startMu.Lock()
+	srv := t.server
+	t.startMu.Unlock()
+	return srv
+}
+
+func (t *Tailscale) start() (*tailscaleInitState, error) {
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+
+	if t.closed {
+		return nil, errors.New("tailscale outbound closed")
+	}
+	if t.serverStarted {
+		return t.initState, nil
+	}
+	if t.serverNeedsReset {
+		dir := t.option.StateDir
+		port := uint16(41641)
+		if t.option.Port != nil {
+			port = *t.option.Port
 		}
-		t.serverStarted = true
-		ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
-		defer cancel()
-		if err := t.applyPrefs(ctx); err != nil {
-			_ = t.server.Close()
-			t.serverStarted = false
-			t.startErr = err
-			t.setBackendInitialized(err)
-			return
+		if t.server != nil {
+			dir = t.server.Dir
+			port = t.server.Port
 		}
-		go t.watchBackendState()
-	})
-	return t.startErr
+		t.server = t.newServer(dir, port)
+		t.initState = newTailscaleInitState()
+		t.serverNeedsReset = false
+	}
+	state := t.initState
+	srv := t.server
+	if err := srv.Start(); err != nil {
+		t.serverNeedsReset = true
+		t.setBackendInitialized(state, err)
+		return nil, err
+	}
+	t.serverStarted = true
+	ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
+	defer cancel()
+	if err := t.applyPrefs(ctx, srv); err != nil {
+		_ = srv.Close()
+		t.serverStarted = false
+		t.serverNeedsReset = true
+		t.setBackendInitialized(state, err)
+		return nil, err
+	}
+	go t.watchBackendState(srv, state)
+	return state, nil
 }
 
 func (t *Tailscale) ensureStarted(ctx context.Context) error {
-	if err := t.start(); err != nil {
+	state, err := t.start()
+	if err != nil {
 		return err
 	}
-	return t.waitBackendInitialized(ctx)
+	return state.wait(ctx, t.ctx)
 }
 
-func (t *Tailscale) watchBackendState() {
-	lc, err := t.server.LocalClient()
+func (t *Tailscale) watchBackendState(srv *tsnet.Server, state *tailscaleInitState) {
+	lc, err := srv.LocalClient()
 	if err != nil {
-		t.setBackendInitialized(err)
+		t.setBackendInitialized(state, err)
 		return
 	}
 	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
 	if err != nil {
-		t.setBackendInitialized(err)
+		t.setBackendInitialized(state, err)
 		return
 	}
 	defer watcher.Close()
@@ -269,7 +347,7 @@ func (t *Tailscale) watchBackendState() {
 	for {
 		n, err := watcher.Next()
 		if err != nil {
-			t.setBackendInitialized(err)
+			t.setBackendInitialized(state, err)
 			return
 		}
 		if n.State == nil {
@@ -277,40 +355,59 @@ func (t *Tailscale) watchBackendState() {
 		}
 
 		if *n.State != ipn.NoState && !backendInitialized {
-			t.setBackendInitialized(nil)
+			t.setBackendInitialized(state, nil)
 			backendInitialized = true
-			if !exitNodeNeedsStatus {
-				return
-			}
 		}
-		if exitNodeNeedsStatus && *n.State == ipn.Running {
-			if err := t.applyExitNodePrefs(t.ctx); err != nil {
-				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
+		if *n.State == ipn.Running {
+			if exitNodeNeedsStatus {
+				if err := t.applyExitNodePrefs(t.ctx, srv); err != nil {
+					log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
+				}
 			}
+			t.logRunningSummary(srv)
 			return
 		}
 	}
 }
 
-func (t *Tailscale) setBackendInitialized(err error) {
+func (t *Tailscale) logRunningSummary(srv *tsnet.Server) {
+	if srv == nil {
+		return
+	}
+	ip4, ip6 := srv.TailscaleIPs()
+	var ips []string
+	if ip4.IsValid() {
+		ips = append(ips, ip4.String())
+	}
+	if ip6.IsValid() {
+		ips = append(ips, ip6.String())
+	}
+	parts := []string{fmt.Sprintf("ips=[%s]", strings.Join(ips, ", "))}
+	if len(t.advertisedRoutes) > 0 {
+		parts = append(parts,
+			fmt.Sprintf("inbound-mode=%s", t.inboundMode),
+			fmt.Sprintf("advertise-routes=[%s]", formatTailscalePrefixes(t.advertisedRoutes)),
+			fmt.Sprintf("udp=%v", t.option.UDP),
+			fmt.Sprintf("udp-timeout=%s", t.udpIdleDuration()),
+		)
+	}
+	if t.hostForward != nil {
+		parts = append(parts, fmt.Sprintf("host-forward=%s(tcp=%v,udp=%v)", t.hostForward.target, t.hostForward.tcp, t.hostForward.udp))
+	}
+	log.Infoln("[Tailscale](%s) node running: %s", t.logName(), strings.Join(parts, " "))
+}
+
+func (t *Tailscale) setBackendInitialized(state *tailscaleInitState, err error) {
+	if state != nil {
+		state.set(err)
+	}
 	t.backendInitOnce.Do(func() {
 		t.backendInitErr = err
 		close(t.backendInitCh)
 	})
 }
 
-func (t *Tailscale) waitBackendInitialized(ctx context.Context) error {
-	select {
-	case <-t.backendInitCh:
-		return t.backendInitErr
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.ctx.Done():
-		return t.ctx.Err()
-	}
-}
-
-func (t *Tailscale) applyPrefs(ctx context.Context) error {
+func (t *Tailscale) applyPrefs(ctx context.Context, srv *tsnet.Server) error {
 	mp, err := buildTailscaleMaskedPrefs(t.option)
 	if err != nil {
 		return err
@@ -318,7 +415,7 @@ func (t *Tailscale) applyPrefs(ctx context.Context) error {
 	if mp == nil {
 		return nil
 	}
-	lc, err := t.server.LocalClient()
+	lc, err := srv.LocalClient()
 	if err != nil {
 		return err
 	}
@@ -336,11 +433,11 @@ func (t *Tailscale) applyPrefs(ctx context.Context) error {
 	return nil
 }
 
-func (t *Tailscale) applyExitNodePrefs(ctx context.Context) error {
+func (t *Tailscale) applyExitNodePrefs(ctx context.Context, srv *tsnet.Server) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	lc, err := t.server.LocalClient()
+	lc, err := srv.LocalClient()
 	if err != nil {
 		return err
 	}
@@ -459,15 +556,26 @@ func formatTailscalePrefixes(routes []netip.Prefix) string {
 	return strings.Join(parts, ", ")
 }
 
+func (t *Tailscale) isInboundLoop(metadata *C.Metadata) bool {
+	if metadata == nil || metadata.Type != C.TUNNEL || metadata.InName == "" {
+		return false
+	}
+	return metadata.InName == t.logName()
+}
+
 func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	if t.isInboundLoop(metadata) {
+		return nil, fmt.Errorf("tailscale outbound %q: inbound-mode tunnel self-loop blocked for %s", t.logName(), metadata.RemoteAddress())
+	}
 	if err = t.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
-	netStack, err := t.server.Netstack(ctx)
+	srv := t.currentServer()
+	netStack, err := srv.Netstack(ctx)
 	if err != nil {
 		return nil, err
 	}
-	v4, v6 := t.server.TailscaleIPs()
+	v4, v6 := srv.TailscaleIPs()
 	options := t.DialOptions()
 	options = append(options, dialer.WithResolver(t.dnsResolver))
 	options = append(options, dialer.WithNetDialer(dialer.NetDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -497,18 +605,22 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 }
 
 func (t *Tailscale) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	if t.isInboundLoop(metadata) {
+		return nil, fmt.Errorf("tailscale outbound %q: inbound-mode tunnel self-loop blocked for %s", t.logName(), metadata.RemoteAddress())
+	}
 	if err = t.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
 	if err = t.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	v4, v6 := t.server.TailscaleIPs()
+	srv := t.currentServer()
+	v4, v6 := srv.TailscaleIPs()
 	src := v4
 	if metadata.DstIP.Is6() {
 		src = v6
 	}
-	pc, err := t.server.ListenPacket("udp", net.JoinHostPort(src.String(), "0"))
+	pc, err := srv.ListenPacket("udp", net.JoinHostPort(src.String(), "0"))
 	if err != nil {
 		return nil, err
 	}
@@ -551,7 +663,7 @@ func (t tailscaleDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) 
 	if !ok {
 		return nil, fmt.Errorf("unsupported query type: %d", q.Qtype)
 	}
-	lc, err := t.tailscale.server.LocalClient()
+	lc, err := t.tailscale.currentServer().LocalClient()
 	if err != nil {
 		return nil, err
 	}
@@ -583,11 +695,14 @@ func (t *Tailscale) Close() error {
 		if t.unregisterDNSResolver != nil {
 			t.unregisterDNSResolver()
 		}
-		t.startOnce.Do(func() {
-			t.startErr = errors.New("tailscale outbound closed")
-		})
-		if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
-			t.closeErr = t.server.Close()
+		t.startMu.Lock()
+		t.closed = true
+		srv := t.server
+		started := t.serverStarted
+		t.serverStarted = false
+		t.startMu.Unlock()
+		if srv != nil && started { // tsnet.Server.Close() must not be called before or concurrently with Start.
+			t.closeErr = srv.Close()
 		}
 	})
 	return t.closeErr

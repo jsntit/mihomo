@@ -5,9 +5,11 @@ package outbound
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -258,6 +260,7 @@ type tailscaleTestTunnel struct {
 	tcpMeta  *C.Metadata
 	udpMeta  *C.Metadata
 	udpKey   string
+	udpCaps  []int
 	natTable *tailscaleTestNatTable
 }
 
@@ -274,6 +277,7 @@ func (tt *tailscaleTestTunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.M
 	tt.mu.Lock()
 	tt.udpMeta = metadata
 	tt.udpKey = packet.LocalAddr().String()
+	tt.udpCaps = append(tt.udpCaps, cap(packet.Data()))
 	tt.mu.Unlock()
 	_, _ = packet.WriteBack(packet.Data(), nil)
 }
@@ -379,15 +383,115 @@ func TestTailscaleForwardToTunnel(t *testing.T) {
 	tun.mu.Lock()
 	udpMeta := tun.udpMeta
 	udpKey := tun.udpKey
+	udpCaps := append([]int(nil), tun.udpCaps...)
 	tun.mu.Unlock()
 	if udpMeta == nil || udpMeta.NetWork != C.UDP || udpMeta.Type != C.TUNNEL ||
 		udpMeta.SrcIP != src.Addr() || udpMeta.DstIP != dst.Addr() || udpMeta.InName != "ts-exit" {
 		t.Fatalf("unexpected UDP metadata: %+v", udpMeta)
+	}
+	if len(udpCaps) != 3 || udpCaps[0] > 64 || udpCaps[1] != 0 || udpCaps[2] > 64 {
+		t.Fatalf("expected right-sized pooled UDP packet caps, got %v", udpCaps)
 	}
 	nat.mu.Lock()
 	deleted := append([]string(nil), nat.deleted...)
 	nat.mu.Unlock()
 	if len(deleted) != 1 || deleted[0] != udpKey {
 		t.Fatalf("NAT deleted keys = %v, want [%s]", deleted, udpKey)
+	}
+}
+
+func TestTailscaleUDPTimeoutConfig(t *testing.T) {
+	tsDefault, err := NewTailscale(TailscaleOption{Name: "ts-udp-default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tsDefault.Close()
+	if got := tsDefault.udpIdleDuration(); got != 60*time.Second {
+		t.Fatalf("default udp timeout = %v, want 60s", got)
+	}
+
+	tsCustom, err := NewTailscale(TailscaleOption{Name: "ts-udp-custom", UDPTimeout: 180})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tsCustom.Close()
+	if got := tsCustom.udpIdleDuration(); got != 180*time.Second {
+		t.Fatalf("custom udp timeout = %v, want 180s", got)
+	}
+
+	if _, err := NewTailscale(TailscaleOption{Name: "ts-udp-negative", UDPTimeout: -5}); err == nil {
+		t.Fatal("expected error for negative udp-timeout")
+	}
+}
+
+func TestTailscaleInboundTunnelSelfLoopBlocked(t *testing.T) {
+	ts, err := NewTailscale(TailscaleOption{Name: "ts-self", InboundMode: "tunnel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+
+	selfMeta := &C.Metadata{
+		NetWork: C.TCP,
+		Type:    C.TUNNEL,
+		InName:  "ts-self",
+		DstIP:   netip.MustParseAddr("1.1.1.1"),
+		DstPort: 443,
+	}
+	if _, err := ts.DialContext(context.Background(), selfMeta); err == nil || !strings.Contains(err.Error(), "self-loop") {
+		t.Fatalf("DialContext self-loop err = %v, want self-loop error", err)
+	}
+	selfUDPMeta := *selfMeta
+	selfUDPMeta.NetWork = C.UDP
+	if _, err := ts.ListenPacketContext(context.Background(), &selfUDPMeta); err == nil || !strings.Contains(err.Error(), "self-loop") {
+		t.Fatalf("ListenPacketContext self-loop err = %v, want self-loop error", err)
+	}
+
+	otherMeta := &C.Metadata{Type: C.TUNNEL, InName: "ts-other"}
+	if ts.isInboundLoop(otherMeta) {
+		t.Fatal("cross-node tunnel traffic should not be treated as self-loop")
+	}
+	nonTunnelMeta := &C.Metadata{Type: C.SOCKS5, InName: "ts-self"}
+	if ts.isInboundLoop(nonTunnelMeta) {
+		t.Fatal("non-tunnel inbound traffic should not be treated as self-loop")
+	}
+}
+
+func TestTailscaleStartBackgroundRetriesUntilSuccess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := &Tailscale{
+		Base: NewBase(BaseOption{Name: "ts-retry"}),
+		ctx:  ctx,
+	}
+	attempts := 0
+	ts.startBackgroundLoop(func() error {
+		attempts++
+		if attempts < 3 {
+			return errors.New("temporary network error")
+		}
+		return nil
+	}, []time.Duration{5 * time.Millisecond, 10 * time.Millisecond})
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	cancelCtx, stop := context.WithCancel(context.Background())
+	tsCancel := &Tailscale{
+		Base: NewBase(BaseOption{Name: "ts-retry-cancel"}),
+		ctx:  cancelCtx,
+	}
+	done := make(chan struct{})
+	go func() {
+		tsCancel.startBackgroundLoop(func() error {
+			stop()
+			return errors.New("cancelled during startup")
+		}, []time.Duration{time.Second})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("startBackgroundLoop did not stop promptly on cancel")
 	}
 }

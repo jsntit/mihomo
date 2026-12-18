@@ -68,7 +68,8 @@ proxies:
     type: tailscale
     auth-key: tskey-auth-xxxx
     state-dir: ./tailscale
-    udp: true # 如需转发内网/出口 UDP（如 DNS、QUIC），必须开启
+    udp: true         # 如需转发内网/出口 UDP（如 DNS、QUIC），必须开启
+    udp-timeout: 60   # 可选；入站 UDP 会话空闲超时（秒），默认 60
     advertise-routes:
       - 192.168.1.0/24
       - fd12:3456:789a::/64
@@ -79,15 +80,16 @@ proxies:
 
 - 路由要在 **Tailscale / Headscale 控制台批准**之后，其他节点才会真正使用。
 - 设为 `[]` 会**清除**已发布的路由；如果直接删除该字段，`state-dir` 里旧的路由记录不会被主动清除。
-- 只要配置了这个字段（包括 `[]`），节点就会在运行时主动启动；仅做配置检查（`-t`）不会启动节点。
+- 只要配置了这个字段（包括 `[]`），节点就会在运行时主动启动，且若开机/弱网阶段启动失败会自动按指数退避重试（`2s → 5s → 15s → 30s`）；仅做配置检查（`-t`）不会启动节点。
+- 节点进入 `Running` 状态后会打印一行汇总日志（包含分配到的 Tailscale IP、`inbound-mode`、已发布路由与 `host-forward` 状态）。
 - 同时发布 `0.0.0.0/0` 和 `::/0` 等于把自己声明成 **exit node**，此时不能再配 `exit-node`。
-- 进入这些网段的 TCP/UDP 由 userspace 网络栈在 mihomo 进程内直接转发（**无需开启 TUN 模式**），UDP 会话空闲超时为 60 秒并复用缓冲池；如需转发子网 UDP，请配置 `udp: true`。
+- 进入这些网段的 TCP/UDP 由 userspace 网络栈在 mihomo 进程内直接转发（**无需开启 TUN 模式**），UDP 会话空闲超时默认 60 秒（可通过 `udp-timeout` 调整）并按包长复用缓冲池；如需转发子网 UDP，请配置 `udp: true`（未开启时首次收到入站子网 UDP 会打印一次 `Warn` 日志提示）。
 - `inbound-mode` 控制入站转发方式（不影响 `host-forward`）：
   - `dialer`（默认）：复用该节点的底层 dialer，沿用 `interface-name`、`routing-mark`、`dialer-proxy`；
   - `direct`：走宿主机系统直连 dialer，与该节点自身的 `dialer-proxy` / `interface-name` / `ip-version` 解耦，适合节点本身走 WAN/代理而子网路由访问本地 LAN 的场景；
-  - `tunnel`：将入站 TCP/UDP 注入 mihomo 规则引擎（`rules`、嗅探与面板连接统计均生效，并附带 `IN-NAME` 为节点名），适合 Exit Node 走分流规则的场景；注意规则中不要把该入站流量再次路由回同一个 `tailscale` 节点以免成环。
+  - `tunnel`：将入站 TCP/UDP 注入 mihomo 规则引擎（`rules`、嗅探与面板连接统计均生效，并附带 `IN-NAME` 为节点名），适合 Exit Node 走分流规则的场景；已内置防自环检测，若规则误把该入站流量再次路由回同一个 `tailscale` 节点会直接拦截报错。
 - 配置热重载或 provider 更新时，会先同步关闭被替换的旧后台节点（释放固定 UDP 端口与 `state-dir`），再启动新节点。
-- 校验：空前缀、非法 CIDR、重复前缀、非法 `inbound-mode` 都会在配置解析阶段报错。
+- 校验：空前缀、非法 CIDR、重复前缀、非法 `inbound-mode`、负数 `udp-timeout` 都会在配置解析阶段报错。
 
 ## 2. `port`：固定 UDP 监听端口
 
@@ -164,11 +166,11 @@ mihomo-<goos>-<output>-<版本>.gz    # windows 为 .zip
 
 ## 单元测试与构建验证
 
-在 `go1.24.4 linux/arm64` 环境下，开启竞态检测（`-race`）与 `-tags with_gvisor` 运行全部 Tailscale 与 ICMP 相关单元测试，**26 个顶层测试（含 36 个子测试）全部通过**：
+在 `go1.24.4 linux/arm64` 环境下，开启竞态检测（`-race`）与 `-tags with_gvisor` 运行全部 Tailscale 与 ICMP 相关单元测试，**29 个顶层测试（含 36 个子测试）全部通过**：
 
 | 包 | 测试命令 | 用例数 | 结果 | 覆盖内容 |
 |---|---|---|---|---|
-| `adapter/outbound` | `go test -race -tags with_gvisor -v ./adapter/outbound -run Tailscale` | 19（+36 子测试） | ✅ PASS | `advertise-routes` 校验/转发/清除、`inbound-mode`（`dialer`/`direct`/`tunnel`）解析与转发、60s UDP 空闲超时与缓冲池、`host-forward` TCP/UDP、`port` 端口配置 |
+| `adapter/outbound` | `go test -race -tags with_gvisor -v ./adapter/outbound -run Tailscale` | 22（+36 子测试） | ✅ PASS | `advertise-routes` 校验/转发/清除、`inbound-mode`（`dialer`/`direct`/`tunnel`）解析/转发与防自环、按包长分配缓冲池、可配置 `udp-timeout`、后台启动退避重试、`host-forward` TCP/UDP、`port` 端口配置 |
 | `adapter/provider` | `go test -race -tags with_gvisor -v ./adapter/provider -run TestBackgroundProxy` | 2 | ✅ PASS | `BackgroundProxy` 生命周期、provider 更新时先关闭旧实例再启动新实例 |
 | `tunnel` | `go test -race -tags with_gvisor -v ./tunnel -run ICMP` | 1 | ✅ PASS | `NETWORK,ICMP` 规则路由解析 |
 | `listener/sing_tun` | `go test -race -tags with_gvisor -v ./listener/sing_tun -run ICMP` | 4 | ✅ PASS | TUN ICMP echo 回复、探测失败拦截、并发取消与限流、空闲超时 |

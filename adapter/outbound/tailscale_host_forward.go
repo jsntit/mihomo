@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+
+	"github.com/metacubex/mihomo/log"
 )
 
 type TailscaleHostForwardOption struct {
@@ -49,8 +51,8 @@ func buildTailscaleHostForward(option *TailscaleHostForwardOption) (*tailscaleHo
 
 func (t *Tailscale) inboundDestination(network string, dst netip.AddrPort) (netip.AddrPort, bool, bool) {
 	var ip4, ip6 netip.Addr
-	if t.server != nil {
-		ip4, ip6 = t.server.TailscaleIPs()
+	if srv := t.currentServer(); srv != nil {
+		ip4, ip6 = srv.TailscaleIPs()
 	}
 	return t.forwardDestination(network, dst, ip4, ip6)
 }
@@ -73,10 +75,15 @@ func (t *Tailscale) forwardDestination(network string, dst netip.AddrPort, ip4, 
 		}
 		return netip.AddrPortFrom(h.target, dst.Port()), true, true
 	}
+	normalized := netip.AddrPortFrom(ip, dst.Port())
 	if network == "udp" && !t.option.UDP {
+		if t.advertisesDestination(normalized) {
+			t.udpDisabledWarnOnce.Do(func() {
+				log.Warnln("[Tailscale](%s) dropped inbound UDP to advertised route %s because udp is false; set udp: true to forward subnet UDP", t.logName(), normalized)
+			})
+		}
 		return netip.AddrPort{}, false, false
 	}
-	normalized := netip.AddrPortFrom(ip, dst.Port())
 	return normalized, false, t.advertisesDestination(normalized)
 }
 

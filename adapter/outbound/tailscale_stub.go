@@ -24,6 +24,7 @@ type TailscaleOption struct {
 	StateDir   string  `proxy:"state-dir,omitempty"`
 	Ephemeral  bool    `proxy:"ephemeral,omitempty"`
 	UDP        bool    `proxy:"udp,omitempty"`
+	UDPTimeout int     `proxy:"udp-timeout,omitempty"`
 	Port       *uint16 `proxy:"port,omitempty"`
 
 	AcceptRoutes           *bool                       `proxy:"accept-routes,omitempty"`

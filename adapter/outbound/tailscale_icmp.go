@@ -25,10 +25,11 @@ func (t *Tailscale) PingICMP(ctx context.Context, destination netip.Addr) error 
 		return err
 	}
 	// Wait for Running, including when the destination is this embedded node.
-	if _, err := t.server.Netstack(ctx); err != nil {
+	srv := t.currentServer()
+	if _, err := srv.Netstack(ctx); err != nil {
 		return err
 	}
-	lc, err := t.server.LocalClient()
+	lc, err := srv.LocalClient()
 	if err != nil {
 		return err
 	}
