@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号 / Release tag（如 v1.19.35-ts）"
+        description: "版本号 / Release tag（如 v1.19.36-ts）"
         required: true
-        default: "v1.19.35-ts"
+        default: "v1.19.36-ts"
       targets:
         description: "编译目标：all(不含 android) / core(常用 10 个) / linux / desktop / freebsd / android，也可逗号分隔，如 linux,darwin"
         required: false
@@ -116,7 +116,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME:-}"
           fi
           case "$VERSION" in
-            ""|Alpha|Alpha-ts|main|master) VERSION="v1.19.35-ts-$(git rev-parse --short HEAD)" ;;
+            ""|Alpha|Alpha-ts|main|master) VERSION="v1.19.36-ts-$(git rev-parse --short HEAD)" ;;
           esac
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "版本号：$VERSION"
