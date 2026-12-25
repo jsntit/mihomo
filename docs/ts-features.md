@@ -6,7 +6,7 @@
 
 ## 与主线的关系
 
-- **基线**：始终是上游最新 release 的 commit（当前 `v1.19.35` / `af0c8cd6`）。
+- **基线**：始终是上游最新 release 的 commit（当前 `v1.19.36` / `d3dadabf36`）。
 - **额外内容**：上游待合并 PR [#3248](https://github.com/MetaCubeX/mihomo/pull/3248) 里的 4 个 Tailscale 提交（来源见下一节）、本分支追加的入站转发与热重载优化提交（`fff9620`），外加 CI 工作流。
 - 除 Tailscale 相关文件、`hub/executor/executor.go`（热重载关闭旧后台节点）和 `docs/config.yaml` 注释外，其余代码与主线完全一致。
 
@@ -162,7 +162,7 @@ CI 工作流 `.github/workflows/build-ts.yml` 一次性产出 36 个目标
 mihomo-<goos>-<output>-<版本>.gz    # windows 为 .zip
 ```
 
-产物版本号自带 `-ts` 后缀，例如 `v1.19.35-ts`，`mihomo -v` 会显示这个版本。
+产物版本号自带 `-ts` 后缀，例如 `v1.19.36-ts`，`mihomo -v` 会显示这个版本。
 
 ## 单元测试与构建验证
 
