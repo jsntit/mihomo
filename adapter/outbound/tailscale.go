@@ -105,6 +105,8 @@ type TailscaleOption struct {
 	UDPTimeout int     `proxy:"udp-timeout,omitempty"`
 	Port       *uint16 `proxy:"port,omitempty"`
 
+	AdvertiseTags []string `proxy:"advertise-tags,omitempty"`
+
 	AcceptRoutes           *bool                       `proxy:"accept-routes,omitempty"`
 	AdvertiseRoutes        []string                    `proxy:"advertise-routes,omitempty"`
 	InboundMode            string                      `proxy:"inbound-mode,omitempty"`
@@ -175,6 +177,11 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		return nil, err
 	}
 	routes, _ := parseTailscaleAdvertiseRoutes(option.AdvertiseRoutes)
+	for _, tag := range option.AdvertiseTags {
+		if err := tailcfg.CheckTag(tag); err != nil {
+			return nil, fmt.Errorf("invalid advertise-tags %q: %w", tag, err)
+		}
+	}
 	if option.StateDir == "" {
 		option.StateDir = "tailscale"
 	}
@@ -226,12 +233,13 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 func (t *Tailscale) newServer(dir string, port uint16) *tsnet.Server {
 	name := t.option.Name
 	srv := &tsnet.Server{
-		Dir:        dir,
-		Hostname:   t.option.Hostname,
-		AuthKey:    t.option.AuthKey,
-		ControlURL: t.option.ControlURL,
-		Ephemeral:  t.option.Ephemeral,
-		Port:       port,
+		Dir:           dir,
+		Hostname:      t.option.Hostname,
+		AuthKey:       t.option.AuthKey,
+		ControlURL:    t.option.ControlURL,
+		Ephemeral:     t.option.Ephemeral,
+		AdvertiseTags: t.option.AdvertiseTags,
+		Port:          port,
 		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", name, network, address)
 			conn, err := t.dialer.DialContext(ctx, network, address)

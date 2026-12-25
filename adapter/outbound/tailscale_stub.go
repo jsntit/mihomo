@@ -27,6 +27,8 @@ type TailscaleOption struct {
 	UDPTimeout int     `proxy:"udp-timeout,omitempty"`
 	Port       *uint16 `proxy:"port,omitempty"`
 
+	AdvertiseTags []string `proxy:"advertise-tags,omitempty"`
+
 	AcceptRoutes           *bool                       `proxy:"accept-routes,omitempty"`
 	AdvertiseRoutes        []string                    `proxy:"advertise-routes,omitempty"`
 	InboundMode            string                      `proxy:"inbound-mode,omitempty"`
