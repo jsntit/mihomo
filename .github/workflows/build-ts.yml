@@ -223,7 +223,7 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.version }}
           name: ${{ needs.prepare.outputs.version }} · Tailscale 增强版
-          prerelease: true
+          prerelease: false
           fail_on_unmatched_files: false
           files: out/*
           body: |
