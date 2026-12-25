@@ -19,7 +19,7 @@
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `ref` | `Alpha-ts` | 打包哪个分支/tag。`Alpha-ts` = 带 Tailscale 增强；`Alpha` = 纯净主线 |
-| `version` | `v1.19.35-ts` | 写进内核 `Version` 与镜像 tag。**默认值就是当前 ts 基线**，手动跑不改也能出对版本；清空则按「tag 名 → 分支 describe → 短 sha」自动推断 |
+| `version` | `v1.19.36-ts` | 写进内核 `Version` 与镜像 tag。**默认值就是当前 ts 基线**，手动跑不改也能出对版本；清空则按「tag 名 → 分支 describe → 短 sha」自动推断 |
 | `platforms` | `linux/amd64,linux/arm64,linux/arm/v7,linux/386` | 可加 `linux/riscv64`。只用 `docker/file-name.sh` 支持的这五个 |
 | `tag_latest` | `true` | 额外打 `latest`。**两套镜像同时维护时，只给其中一套开** |
 | `push` | `true` | 关掉则只构建不推送，用于验证 |
@@ -31,7 +31,7 @@
 | 场景 | 该怎么做 |
 |---|---|
 | 就想出当前这版 ts 镜像 | 什么都不改，直接 Run |
-| 想把版本号交给自动推断 | 把 `version` 清空（得到 `v1.19.35-ts-Alpha-ts-<sha>`） |
+| 想把版本号交给自动推断 | 把 `version` 清空（得到 `v1.19.36-ts-Alpha-ts-<sha>`） |
 | 上游升级、ts 补丁已重放 | 改 `version`（如 `v1.19.36-ts`），同时改 `BASELINE` |
 | 只想验证构建不推送 | `push` 关掉 |
 
@@ -46,7 +46,7 @@
 ### `BASELINE` 文件
 
 仓库根目录的 `BASELINE` 记录「ts 分支当前跟上到哪个上游版本」，巡检拿它跟上游最新 release 比。
-**把 ts 补丁重放到新上游之后，记得同步改这个文件**（`v1.19.35` 这种格式），否则巡检会反复判定
+**把 ts 补丁重放到新上游之后，记得同步改这个文件**（`v1.19.36` 这种格式），否则巡检会反复判定
 「上游有新版本」，每周都白构建一次。
 
 > 巡检只负责「上游发版 → 出新镜像」，**不会**替你把补丁 rebase 到新上游。带 `-ts` 后缀的镜像
@@ -64,17 +64,17 @@
 拉取：
 
 ```bash
-docker pull ghcr.io/jsntit/mihomo:v1.19.35-ts        # 多架构 index，按本机平台自动挑
+docker pull ghcr.io/jsntit/mihomo:v1.19.36-ts        # 多架构 index，按本机平台自动挑
 ```
 
 除了多架构 tag，每个平台还有自己的独立 tag，在 GHCR 版本列表里一眼能看出是哪个平台，
 也方便指定架构：
 
 ```bash
-docker pull ghcr.io/jsntit/mihomo:v1.19.35-ts-amd64
-docker pull ghcr.io/jsntit/mihomo:v1.19.35-ts-arm64
-docker pull ghcr.io/jsntit/mihomo:v1.19.35-ts-armv7
-docker pull ghcr.io/jsntit/mihomo:v1.19.35-ts-386
+docker pull ghcr.io/jsntit/mihomo:v1.19.36-ts-amd64
+docker pull ghcr.io/jsntit/mihomo:v1.19.36-ts-arm64
+docker pull ghcr.io/jsntit/mihomo:v1.19.36-ts-armv7
+docker pull ghcr.io/jsntit/mihomo:v1.19.36-ts-386
 ```
 
 这些 tag 指向的就是 index 里那四个子 manifest，digest 与 index 内的完全一致（不是复制出来的新镜像）。
@@ -84,15 +84,15 @@ docker pull ghcr.io/jsntit/mihomo:v1.19.35-ts-386
 ```bash
 docker run -d --name mihomo --network host --cap-add NET_ADMIN \
   -v /opt/mihomo:/root/.config/mihomo \
-  ghcr.io/jsntit/mihomo:v1.19.35-ts -d /root/.config/mihomo
+  ghcr.io/jsntit/mihomo:v1.19.36-ts -d /root/.config/mihomo
 ```
 
 两套镜像建议的 tag 方案：
 
 | 来源 | version | latest |
 |---|---|---|
-| `Alpha-ts`（增强） | `v1.19.35-ts` | ✅ |
-| `Alpha`（主线） | `v1.19.35` | ❌（或反过来，按你需要） |
+| `Alpha-ts`（增强） | `v1.19.36-ts` | ✅ |
+| `Alpha`（主线） | `v1.19.36` | ❌（或反过来，按你需要） |
 
 ## 流程说明
 
